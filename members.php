@@ -1,7 +1,6 @@
 <?php
 session_start();
 
-// Check if employee is logged in and get their name
 $current_employee = isset($_SESSION['employee_name']) ? $_SESSION['employee_name'] : 'Guest';
 
 $host = "localhost";
@@ -15,11 +14,16 @@ if ($conn->connect_error) {
     die("Database connection failed: " . $conn->connect_error);
 }
 
-// Auto update status based on expiry
+// Auto update status based on expiry and renewal history
+// Inactive = no renewal for 5+ months (150 days)
 $current_date = date('Y-m-d');
+$inactive_threshold = date('Y-m-d', strtotime('-5 months'));
+
 $update_sql = "
     UPDATE members_tbl
     SET status = CASE
+        WHEN is_deleted = 1 THEN 'Deleted'
+        WHEN expiry_date < '$current_date' AND registration_date < '$inactive_threshold' THEN 'Inactive'
         WHEN expiry_date < '$current_date' THEN 'Expired'
         ELSE 'Active'
     END
@@ -63,6 +67,8 @@ $conn->close();
           <option value="all">All Members</option>
           <option value="active">Active</option>
           <option value="expired">Expired</option>
+          <option value="inactive">Inactive</option>
+          <option value="deleted">Deleted</option>
           <option value="student">Student</option>
           <option value="premium">Premium</option>
           <option value="standard">Standard</option>
@@ -81,13 +87,14 @@ $conn->close();
           <th>Expiry Date</th>
           <th>Status</th>
           <th>QR Code</th>
+          <th>Actions</th>
         </tr>
       </thead>
 
       <tbody>
         <?php
         if (empty($members)) {
-          echo '<tr><td colspan="8" style="text-align: center; padding: 20px; color: #666;">No members registered yet.</td></tr>';
+          echo '<tr><td colspan="9" style="text-align: center; padding: 20px; color: #666;">No members registered yet.</td></tr>';
         } else {
           foreach ($members as $member) {
             $full_name = htmlspecialchars($member['first_name'] . ' ' . $member['last_name']);
@@ -102,8 +109,9 @@ $conn->close();
             $member_id = htmlspecialchars($member['member_id']);
             $phone = htmlspecialchars($member['phone']);
             
-            // Fix: Display the registered_by value from database, with fallback
             $registered_by = !empty($member['registered_by']) ? htmlspecialchars($member['registered_by']) : 'Unknown Staff';
+            
+            $is_deleted = isset($member['is_deleted']) && $member['is_deleted'] == 1;
         ?>
 
         <tr class="member-row" data-member-id="<?php echo $member['member_id']; ?>">
@@ -124,10 +132,23 @@ $conn->close();
               <i class="fa-solid fa-qrcode"></i> View QR
             </button>
           </td>
+          <td>
+            <div class="action-buttons">
+              <?php if ($is_deleted): ?>
+                <button class="btn-restore" onclick="restoreMember('<?php echo $member['member_id']; ?>', '<?php echo addslashes($full_name); ?>')">
+                  <i class="fa-solid fa-undo"></i> Restore
+                </button>
+              <?php else: ?>
+                <button class="btn-delete" onclick="deleteMember('<?php echo $member['member_id']; ?>', '<?php echo addslashes($full_name); ?>')">
+                  <i class="fa-solid fa-trash-alt"></i> Delete
+                </button>
+              <?php endif; ?>
+            </div>
+          </td>
         </tr>
 
         <tr class="details-row" style="display:none;">
-          <td colspan="8">
+          <td colspan="9">
             <div class="details-box">
               <p><strong>Gender:</strong> <?php echo htmlspecialchars($member['gender']); ?></p>
               <p><strong>Date of Birth:</strong> 
@@ -150,7 +171,18 @@ $conn->close();
                     }
                 ?>
               </p>
-              <p><strong>Registered By:</strong> <span style="color: #667eea; font-weight: 600;"><?php echo $registered_by; ?></span></p>
+
+              <p><strong>Registered By:</strong> 
+                    <span style="color: #667eea; font-weight: 600;"><?php echo $registered_by; ?></span>
+              </p>
+
+              <?php if (!empty($member['deleted_by'])): ?>
+                 <p><strong>Deleted By:</strong> 
+                      <span style="color: #e63946; font-weight: 600;"><?php echo htmlspecialchars($member['deleted_by']); ?></span>
+                 </p>
+              <?php endif; ?>
+
+
             </div>
           </td>
         </tr>
@@ -162,6 +194,26 @@ $conn->close();
       </tbody>
     </table>
   </div>
+
+  <style>
+    .action-buttons {
+      display: flex;
+      gap: 8px;
+    }
+    .btn-restore {
+      background: #4caf50;
+      color: white;
+      border: none;
+      padding: 8px 12px;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 12px;
+      transition: background 0.3s;
+    }
+    .btn-restore:hover {
+      background: #45a049;
+    }
+  </style>
 
   <script>
     window.addEventListener("DOMContentLoaded", () => {
@@ -207,6 +259,8 @@ $conn->close();
             selectedFilter === "all" ||
             (selectedFilter === "active" && status === "active") ||
             (selectedFilter === "expired" && status === "expired") ||
+            (selectedFilter === "inactive" && status === "inactive") ||
+            (selectedFilter === "deleted" && status === "deleted") ||
             (selectedFilter === "student" && type.includes("student")) ||
             (selectedFilter === "premium" && type.includes("premium")) ||
             (selectedFilter === "standard" && type.includes("standard"));
@@ -266,6 +320,58 @@ $conn->close();
       } catch (error) {
         console.error('Error:', error);
         alert('Failed to load QR code. Please try again.');
+      }
+    }
+
+    async function deleteMember(memberId, memberName) {
+      if (!confirm(`Are you sure you want to delete member "${memberName}" (ID: ${memberId})?\n\nThis will mark them as deleted but they will still appear in the members list.`)) {
+        return;
+      }
+
+      try {
+        const res = await fetch('membershipSer.php?action=deleteMember', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ member_id: memberId })
+        });
+
+        const data = await res.json();
+
+        if (data.status === "success") {
+          alert(data.message);
+          location.reload();
+        } else {
+          alert('Error: ' + data.message);
+        }
+      } catch (error) {
+        console.error('Error:', error);
+        alert('Failed to delete member. Please try again.');
+      }
+    }
+
+    async function restoreMember(memberId, memberName) {
+      if (!confirm(`Are you sure you want to restore member "${memberName}" (ID: ${memberId})?\n\nThis will mark them as Active and they can check in/out and renew their membership.`)) {
+        return;
+      }
+
+      try {
+        const res = await fetch('membershipSer.php?action=restoreMember', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ member_id: memberId })
+        });
+
+        const data = await res.json();
+
+        if (data.status === "success") {
+          alert(data.message);
+          location.reload();
+        } else {
+          alert('Error: ' + data.message);
+        }
+      } catch (error) {
+        console.error('Error:', error);
+        alert('Failed to restore member. Please try again.');
       }
     }
   </script>

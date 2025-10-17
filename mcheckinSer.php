@@ -11,9 +11,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
 ob_start();
 
 try {
-    // ===========================================
-    // Database Connection
-    // ===========================================
     $conn = new mysqli("localhost", "root", "", "g14");
 
     if ($conn->connect_error) {
@@ -22,9 +19,6 @@ try {
 
     $conn->set_charset("utf8mb4");
 
-    // ===========================================
-    // Input Handling
-    // ===========================================
     $rawInput = file_get_contents("php://input");
     $data = json_decode($rawInput);
 
@@ -33,18 +27,21 @@ try {
     }
 
     $member_id_input = $conn->real_escape_string(trim($data->member_id));
-    $member_id = $member_id_input; // Initial assignment, may be overwritten if found in DB
+    $member_id = $member_id_input;
     
-    // ===========================================
-    // Member/Walk-in Lookup (Supports ID and Name search)
-    // ===========================================
     $memberName = "";
     $memberFound = false;
     $memberType = "";
     $searchName = '%' . $member_id_input . '%';
+    $isDeleted = false;
 
     // 1. Check members_tbl first (Regular Members)
-    $stmt = $conn->prepare("SELECT member_id, CONCAT(IFNULL(first_name, ''), ' ', IFNULL(last_name, '')) as name FROM members_tbl WHERE member_id = ? OR CONCAT(first_name, ' ', last_name) LIKE ? LIMIT 1");
+    $stmt = $conn->prepare("SELECT member_id, CONCAT(IFNULL(first_name, ''), ' ', IFNULL(last_name, '')) as name, IFNULL(is_deleted, 0) as is_deleted, expiry_date, status FROM members_tbl WHERE member_id = ? OR CONCAT(first_name, ' ', last_name) LIKE ? LIMIT 1");
+    
+    if (!$stmt) {
+        throw new Exception("Prepare failed: " . $conn->error);
+    }
+    
     $stmt->bind_param("ss", $member_id_input, $searchName);
     $stmt->execute();
     $result = $stmt->get_result();
@@ -55,12 +52,18 @@ try {
         $memberName = trim($memberData['name']);
         $memberFound = true;
         $memberType = "Regular Member";
+        $isDeleted = $memberData['is_deleted'] == 1;
     }
     $stmt->close();
 
     // 2. If not found, check walkin_members_tbl (Walk-in Members)
     if (!$memberFound) {
         $stmt = $conn->prepare("SELECT member_id, CONCAT(IFNULL(first_name, ''), ' ', IFNULL(last_name, '')) as name FROM walkin_members WHERE member_id = ? OR CONCAT(first_name, ' ', last_name) LIKE ? LIMIT 1");
+        
+        if (!$stmt) {
+            throw new Exception("Prepare failed: " . $conn->error);
+        }
+        
         $stmt->bind_param("ss", $member_id_input, $searchName);
         $stmt->execute();
         $result = $stmt->get_result();
@@ -71,35 +74,40 @@ try {
             $memberName = trim($walkinData['name']);
             $memberFound = true;
             $memberType = "Walk-in Member";
+            $isDeleted = false;
         }
         $stmt->close();
     }
 
-    // 3. Handle a new walk-in by name (if input is not a standard ID format)
+    // 3. Handle a new walk-in by name
     if (!$memberFound) {
-        // Simple check: if it doesn't look like an existing ID (e.g., M0001 or NB0001), treat it as a name.
         if (!preg_match('/^[A-Z]{1,2}\d+$/i', $member_id_input)) {
-            // Use a specific "WID" (Walk-In Daily) prefix for temporary logging
-            $member_id = "WID_" . hash('crc32', $member_id_input); // Use a temporary hash-based ID
+            $member_id = "WID_" . hash('crc32', $member_id_input);
             $memberName = $member_id_input;
             $memberType = "New Walk-in (Name Only)";
             $memberFound = true;
+            $isDeleted = false;
         } else {
              throw new Exception("Member ID or Name '$member_id_input' not found in our system");
         }
+    }
+
+    // CHECK IF MEMBER IS DELETED - PREVENT CHECK IN/OUT
+    if ($isDeleted) {
+        throw new Exception("This member account has been deleted and cannot check in or out. Please contact the administrator to restore the account.");
     }
 
     if (empty($memberName)) {
         $memberName = "Unknown Member";
     }
 
-    // ===========================================
     // Determine Check In/Check Out Action
-    // ===========================================
-
-    // Get the latest attendance action for this member today
-    // NOTE: This logic applies only to the physical attendance log, not the walkin_members table status.
     $stmt = $conn->prepare("SELECT action FROM memattendance_tbl WHERE member_id = ? AND date = CURDATE() ORDER BY id DESC LIMIT 1");
+    
+    if (!$stmt) {
+        throw new Exception("Prepare failed: " . $conn->error);
+    }
+    
     $stmt->bind_param("s", $member_id);
     $stmt->execute();
     $latestResult = $stmt->get_result();
@@ -110,22 +118,21 @@ try {
     }
     $stmt->close();
 
-    // Determine the next action:
-    // If no record or last record was Check Out, the next action is Check In.
-    // If last record was Check In, the next action is Check Out.
     if ($latestAction === null || $latestAction === "Check Out") {
         $actionText = "Check In";
         $welcomeText = "Welcome";
-    } else { // $latestAction === "Check In"
+    } else {
         $actionText = "Check Out";
         $welcomeText = "Goodbye";
     }
 
-    // ===========================================
     // Insert Attendance Record
-    // ===========================================
-    
     $stmt = $conn->prepare("INSERT INTO memattendance_tbl (member_id, name, action, date, time) VALUES (?, ?, ?, CURDATE(), CURTIME())");
+    
+    if (!$stmt) {
+        throw new Exception("Prepare failed: " . $conn->error);
+    }
+    
     $stmt->bind_param("sss", $member_id, $memberName, $actionText);
     
     if (!$stmt->execute()) {

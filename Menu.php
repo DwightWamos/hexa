@@ -22,7 +22,25 @@ $employee_role = $_SESSION['role'] ?? 'employee';
 <body>
   <div class="sidebar">
     <div class="sidebar-header">
-      <h1><i class="fas fa-dumbbell"></i> G14 FITNESS CENTRE</h1>
+      <a href="Menu.php" style="text-decoration: none;">
+  <h1 style="
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      background-color: none;
+      color: black;
+      padding: 12px 24px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: 0.3s;
+      font-family: Arial, sans-serif;">
+    
+    <i class="fas fa-dumbbell"></i> G14 FITNESS CENTRE
+  </h1>
+</a>
+
+<!-- Font Awesome (if not already included) -->
+<script src="https://kit.fontawesome.com/a076d05399.js" crossorigin="anonymous"></script>
       <div class="employee-info">
         <span id="employee-name"><?php echo htmlspecialchars($employee_name); ?></span> 
         <small>(<span id="employee-role"><?php echo htmlspecialchars(ucfirst($employee_role)); ?></span>)</small>

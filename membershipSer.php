@@ -9,7 +9,6 @@ require __DIR__ . '/PHPMailer-master/src/Exception.php';
 require __DIR__ . '/PHPMailer-master/src/PHPMailer.php';
 require __DIR__ . '/PHPMailer-master/src/SMTP.php';
 
-// Start session to get logged-in employee info
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
@@ -138,6 +137,88 @@ function sendEmailWithAttachment($to_email, $to_name, $member_id, $qr_filepath, 
     }
 }
 
+// ===== RESTORE MEMBER HANDLER =====
+if (isset($_GET['action']) && $_GET['action'] === 'restoreMember') {
+    $input = json_decode(file_get_contents('php://input'), true);
+    $member_id = $input['member_id'] ?? '';
+    
+    if (empty($member_id)) {
+        echo json_encode(['status' => 'error', 'message' => 'Member ID is required']);
+        exit;
+    }
+    
+    try {
+        $stmt = $conn->prepare("UPDATE members_tbl SET is_deleted = 0, status = 'Active' WHERE member_id = :member_id");
+        $stmt->execute([':member_id' => $member_id]);
+        
+        if ($stmt->rowCount() > 0) {
+            echo json_encode([
+                'status' => 'success',
+                'message' => 'Member has been restored successfully and is now Active'
+            ]);
+        } else {
+            echo json_encode([
+                'status' => 'error',
+                'message' => 'Member not found'
+            ]);
+        }
+    } catch (PDOException $e) {
+        echo json_encode([
+            'status' => 'error',
+            'message' => 'Failed to restore member: ' . $e->getMessage()
+        ]);
+    }
+    exit;
+}
+
+// ===== DELETE MEMBER HANDLER =====
+if (isset($_GET['action']) && $_GET['action'] === 'deleteMember') {
+    $input = json_decode(file_get_contents('php://input'), true);
+    $member_id = $input['member_id'] ?? '';
+    $deleted_by = $_SESSION['employee_name'] ?? 'Unknown Staff'; // ✅ Added line
+
+    if (empty($member_id)) {
+        echo json_encode(['status' => 'error', 'message' => 'Member ID is required']);
+        exit;
+    }
+
+    try {
+        // Ensure the column exists
+        $check_column = $conn->query("SHOW COLUMNS FROM members_tbl LIKE 'deleted_by'");
+        if ($check_column->rowCount() == 0) {
+            $conn->exec("ALTER TABLE members_tbl ADD COLUMN deleted_by VARCHAR(100) NULL AFTER is_deleted");
+        }
+
+        // Mark as deleted + record who deleted
+        $stmt = $conn->prepare("UPDATE members_tbl 
+                                SET is_deleted = 1, status = 'Deleted', deleted_by = :deleted_by 
+                                WHERE member_id = :member_id");
+        $stmt->execute([
+            ':member_id' => $member_id,
+            ':deleted_by' => $deleted_by
+        ]);
+
+        if ($stmt->rowCount() > 0) {
+            echo json_encode([
+                'status' => 'success',
+                'message' => 'Member marked as deleted successfully by ' . $deleted_by
+            ]);
+        } else {
+            echo json_encode([
+                'status' => 'error',
+                'message' => 'Member not found or already deleted'
+            ]);
+        }
+    } catch (PDOException $e) {
+        echo json_encode([
+            'status' => 'error',
+            'message' => 'Failed to delete member: ' . $e->getMessage()
+        ]);
+    }
+    exit;
+}
+
+
 // Handle "View QR" request
 if (isset($_GET['action']) && $_GET['action'] === 'sendMemberQR') {
     $input = json_decode(file_get_contents('php://input'), true);
@@ -176,15 +257,26 @@ if (isset($_GET['action']) && $_GET['action'] === 'sendMemberQR') {
     exit;
 }
 
-/* Main registration flow */
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    // Get logged-in employee name from session
+/* Main registration flow - FIXED */
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_GET['action'])) {
     $registered_by = $_SESSION['employee_name'] ?? 'Unknown Staff';
+    
+    // Extract raw email BEFORE sanitization
+    $raw_email = $_POST['email'] ?? '';
+    
+    // Validate email format BEFORE cleaning
+    if (empty($raw_email) || !filter_var($raw_email, FILTER_VALIDATE_EMAIL)) {
+        echo json_encode(['success' => false, 'message' => 'Valid email is required']);
+        exit;
+    }
+    
+    // NOW clean the data
+    $email = clean($raw_email);
     
     $memberData = [
         'first_name' => clean($_POST['first_name'] ?? ''),
         'last_name' => clean($_POST['last_name'] ?? ''),
-        'email' => clean($_POST['email'] ?? ''),
+        'email' => $email,
         'phone' => clean($_POST['phone'] ?? ''),
         'date_of_birth' => clean($_POST['date_of_birth'] ?? ''),
         'gender' => clean($_POST['gender'] ?? ''),
@@ -196,8 +288,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         'emergency_contact_phone' => clean($_POST['emergency_contact_phone'] ?? '')
     ];
 
-    if (empty($memberData['email']) || !filter_var($memberData['email'], FILTER_VALIDATE_EMAIL)) {
-        echo json_encode(['success' => false, 'message' => 'Valid email is required']);
+    // Verify we have a first name and last name
+    if (empty($memberData['first_name']) || empty($memberData['last_name'])) {
+        echo json_encode(['success' => false, 'message' => 'First name and last name are required']);
         exit;
     }
 
@@ -205,6 +298,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $height = is_numeric($memberData['height']) ? (int)$memberData['height'] : null;
     $weight = is_numeric($memberData['weight']) ? (int)$memberData['weight'] : null;
 
+    // Check if email already exists
     $stmt = $conn->prepare("SELECT member_id FROM members_tbl WHERE email = :email LIMIT 1");
     $stmt->execute([':email' => $memberData['email']]);
     if ($stmt->fetch()) {
@@ -218,11 +312,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $sql = "INSERT INTO members_tbl (
             member_id, first_name, last_name, email, phone, date_of_birth, gender,
             height, weight, membership_type, payment_method,
-            emergency_contact_name, emergency_contact_phone, registered_by, registration_date, expiry_date
+            emergency_contact_name, emergency_contact_phone, registered_by, registration_date, expiry_date, is_deleted, status
         ) VALUES (
             :member_id, :first_name, :last_name, :email, :phone, :date_of_birth, :gender,
             :height, :weight, :membership_type, :payment_method,
-            :emergency_contact_name, :emergency_contact_phone, :registered_by, NOW(), DATE_ADD(NOW(), INTERVAL 1 MONTH)
+            :emergency_contact_name, :emergency_contact_phone, :registered_by, NOW(), DATE_ADD(NOW(), INTERVAL 1 MONTH), 0, 'Active'
         )";
 
         $stmt = $conn->prepare($sql);
